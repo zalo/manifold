@@ -275,6 +275,7 @@ struct Manifold::Impl {
       double tolerance, ExecutionContext::Impl* ctx = nullptr) const;
 
   // minkowski.cpp
+  std::vector<std::vector<vec3>> ConvexParts(ExecutionContext::Impl* ctx) const;
   Manifold Minkowski(const Impl& other, bool inset,
                      ExecutionContext::Impl* ctx = nullptr) const;
 };

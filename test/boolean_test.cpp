@@ -1233,6 +1233,36 @@ TEST(Boolean, MinkowskiSumTranslatedComponents) {
   }
 }
 
+TEST(Boolean, MinkowskiSumThinParts) {
+  // Parts thinner than epsilon are left out of a convex decomposition, but
+  // sweeping them makes them thick.
+  const auto fine = [](vec3 size) {
+    return Manifold::Cube(size).WithPrecision(kMinRelativePrecision);
+  };
+  const Manifold cube = fine(vec3(1.0));
+  const Manifold fin = fine({3, 1, 1e-8}).Translate({0, 0, 0.5});
+  const Manifold finned = (cube + fin).WithPrecision(1e-6);
+  ASSERT_NEAR(finned.BoundingBox().max.x, 3, 1e-12);
+  ASSERT_EQ(finned.ConvexDecomposition().size(), 1u);
+  // Joined on both sides, so all of its verts are on something thicker.
+  const Manifold web =
+      (cube + fin + cube.Translate({2, 0, 0})).WithPrecision(1e-6);
+  ASSERT_EQ(web.ConvexDecomposition().size(), 2u);
+
+  const Manifold box = Manifold::Cube(vec3(0.5));
+  const double cubeVolume = 1.5 * 1.5 * 1.5;
+  for (const Manifold& sum :
+       {finned.MinkowskiSum(box), box.MinkowskiSum(finned)})
+    EXPECT_NEAR(sum.Volume(), cubeVolume + 2 * 1.5 * 0.5, 1e-6);
+  EXPECT_NEAR(web.MinkowskiSum(box).Volume(), 2 * cubeVolume + 0.5 * 1.5 * 0.5,
+              1e-6);
+  // Two thin parts can have a thick sum too. All of these extend from y = 0 to
+  // 2, so add up the areas that each pair of parts adds in the XZ plane.
+  const Manifold post = (cube + fine({1e-8, 1, 3})).WithPrecision(1e-6);
+  const double area = 2 * 2 + 2 * 1 + 1 * 2 + (1 * 0.5 + 2 * 1.5);
+  EXPECT_NEAR(finned.MinkowskiSum(post).Volume(), 2 * area, 1e-6);
+}
+
 TEST(Boolean, MinkowskiDifferenceEnclosingNonConvexCutter) {
   const Manifold smallBase =
       Manifold::Cube(vec3(1.0), true) +

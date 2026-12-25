@@ -1154,10 +1154,9 @@ Manifold Manifold::TrimByPlane(vec3 normal, double originOffset) const {
  * This corresponds to the morphological dilation of the manifold. The result
  * has no properties.
  *
- * @note Performance is best when using convex objects. Other inputs are split
- * by ConvexDecomposition, and performance scales with the product of their
- * numbers of pieces. That is about one for each facet of a curved concave
- * surface, so keep the facets of those low.
+ * @note Two convex objects are the fastest. For others the time depends on the
+ * number of pairs of a face or edge of one with a vert or edge of the other
+ * that can touch.
  *
  * @param other The other manifold to minkowski sum to this one.
  */
@@ -1179,10 +1178,8 @@ Manifold Manifold::MinkowskiSum(const Manifold& other) const {
  * Subtract the sweep of the other manifold across this manifold's surface.
  * This corresponds to the morphological erosion of the manifold.
  *
- * @note Performance is best when using convex objects. It scales with this
- * manifold's face count, so keep that low. If neither input is convex, it also
- * scales with the number of pieces the other is split into by
- * ConvexDecomposition.
+ * @note The time depends on the number of pairs of a face or edge of one with a
+ * vert or edge of the other that can touch.
  *
  * @param other The other manifold to minkowski subtract from this one.
  */

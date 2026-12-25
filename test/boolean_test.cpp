@@ -1263,6 +1263,20 @@ TEST(Boolean, MinkowskiSumThinParts) {
   EXPECT_NEAR(finned.MinkowskiSum(post).Volume(), 2 * area, 1e-6);
 }
 
+// The steps of the convolution run in parallel, which must not show.
+TEST(Boolean, MinkowskiSumDeterministic) {
+  const Manifold ball = Manifold::Sphere(1, {32});
+  const Manifold bowl = ball - ball.Translate({0, 0, 0.5});
+  const Manifold tool = bowl.Scale(vec3(0.3)).Rotate(20, 30, 40);
+  const MeshGL64 first = bowl.MinkowskiSum(tool).GetMeshGL64();
+  EXPECT_GT(first.NumTri(), 1000);
+  for (int i = 0; i < 5; ++i) {
+    const MeshGL64 again = bowl.MinkowskiSum(tool).GetMeshGL64();
+    EXPECT_EQ(first.vertProperties, again.vertProperties);
+    EXPECT_EQ(first.triVerts, again.triVerts);
+  }
+}
+
 // A tool larger than a hole touches the part all around it, so the convolution
 // winds zero times around points that are in the sum.
 TEST(Boolean, MinkowskiSumHoles) {

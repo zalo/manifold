@@ -13,8 +13,10 @@
 // limitations under the License.
 
 #include <array>
+#include <atomic>
+#include <functional>
 #include <map>
-#include <unordered_map>
+#include <utility>
 
 #include "disjoint_sets.h"
 #include "exact.h"
@@ -36,6 +38,9 @@
 //   and they come in pairs. What remains is closed.
 // - Each closed surface faces one empty cell, or a false cavity where A and B
 //   touch elsewhere. One contact test tells which.
+//
+// All steps run in parallel. Each makes the same lists in the same order for
+// any number of threads.
 
 namespace {
 using namespace manifold;
@@ -73,6 +78,12 @@ struct Facet {
   std::array<int, 4> seg;
 };
 
+// The corners of a facet to be.
+struct Polygon {
+  int n;
+  std::array<vec3, 4> corner;
+};
+
 // A line segment shared by all facets that contain it: a facet's border, or
 // where the facets f and g cross.
 struct Segment {
@@ -95,6 +106,17 @@ struct Half {
   int next = -1;
   int loop = -1;
   int pair = -1;
+  bool isInner = false;  // Known not to be on the boundary.
+};
+
+// What a part of the work adds to the lists of all points, segments and so on.
+// Points and segments in here have the ids that follow those of all others.
+struct Added {
+  std::vector<Point> points;
+  std::vector<Segment> segs;
+  std::vector<Ref> refs;
+  std::vector<std::pair<int, int>> inserts;  // segment, point
+  std::vector<std::pair<int, int>> equal;    // points
 };
 
 struct Operand {
@@ -139,6 +161,35 @@ int MaxAxis(vec3 v) {
   return v.x >= v.y && v.x >= v.z ? 0 : v.y >= v.z ? 1 : 2;
 }
 
+// For each key, the index of the first one that is equal to it.
+template <typename Key, typename Hash>
+Vec<int> FirstEqual(const Vec<Key>& key, Hash hash) {
+  size_t size = 64;
+  while (size < 2 * key.size()) size *= 2;
+  // Each slot is for one key: zero, or one more than the lowest index so far.
+  std::vector<std::atomic<int>> slots(size);
+  const auto find = [&](size_t i) -> std::atomic<int>& {
+    for (size_t h = hash(key[i]);; ++h) {
+      auto& slot = slots[h & (size - 1)];
+      int old = slot;
+      if (old == 0 && slot.compare_exchange_strong(old, i + 1)) return slot;
+      if (key[old - 1] == key[i]) return slot;
+    }
+  };
+  const auto policy = autoPolicy(key.size());
+  for_each_n(policy, countAt(0_uz), key.size(), [&](size_t i) {
+    auto& slot = find(i);
+    const int id = i + 1;
+    int old = slot;
+    while (id < old && !slot.compare_exchange_weak(old, id)) {
+    }
+  });
+  Vec<int> first(key.size());
+  for_each_n(policy, countAt(0_uz), key.size(),
+             [&](size_t i) { first[i] = find(i) - 1; });
+  return first;
+}
+
 // Breaks ties: B is thought to be turned about this axis by an infinitesimal
 // angle. Any direction not related to the input will do.
 const vec3 kTurn(7919, 5501, 3271);
@@ -165,11 +216,11 @@ class Convolution {
   // inside. Then only facets that face outward can be on the boundary.
   bool IsSolid(const Operand& P, const Impl& impl) const {
     Convolution own(*this);
-    for (const ivec3& t : P.tri) {
-      const size_t n = own.facets_.size();
-      own.AddFacet({P.pos[t[0]], P.pos[t[1]], P.pos[t[2]]}, 3);
-      if (own.facets_.size() == n) return false;
-    }
+    Vec<Polygon> polygon;
+    for (const ivec3& t : P.tri)
+      polygon.push_back({3, {P.pos[t[0]], P.pos[t[1]], P.pos[t[2]]}});
+    own.SetFacets(polygon);
+    if (own.facets_.size() != P.tri.size()) return false;
     own.CrossFacets();
     if (!own.refs_.empty()) return false;
     const std::vector<int> part = PartOfVert(impl);
@@ -218,17 +269,109 @@ class Convolution {
   ExecutionContext::Impl* ctx_;
   vec3 offset_;
 
-  std::vector<Point> points_;
-  std::vector<Facet> facets_;
-  std::vector<Plane> planes_;
-  std::vector<Segment> segs_;
-  std::vector<Ref> refs_;
-  std::vector<std::pair<int, int>> inserts_;  // segment, point
-  std::vector<int> parent_;                   // of equal points
-  std::vector<int> chainStart_, chain_;
-  std::vector<Half> half_;
+  Vec<Point> points_;
+  Vec<Facet> facets_;
+  Vec<Plane> planes_;
+  Vec<Segment> segs_;
+  Vec<Ref> refs_;
+  Vec<std::pair<int, int>> inserts_;  // segment, point
+  Vec<std::pair<int, int>> equal_;    // points
+  Vec<int> same_;                     // the lowest of equal points
+  Vec<int> chainStart_, chainEnd_, chain_;
+  Vec<Half> half_;
   int numLoop_ = 0;
-  std::vector<char> keepLoop_;
+  Vec<char> keepLoop_;
+
+  // -------------------------------------------------------------- Parallel
+
+  // Runs f(begin, end, part) for chunks of n items and returns the parts. The
+  // chunks don't depend on the number of threads.
+  template <typename Part, typename F>
+  std::vector<Part> InChunks(size_t n, size_t size, F f) const {
+    std::vector<Part> parts((n + size - 1) / size);
+    for_each_n(
+        autoPolicy(parts.size(), 1), countAt(0_uz), parts.size(), ctx_,
+        [&](size_t i) { f(i * size, std::min(n, (i + 1) * size), parts[i]); });
+    return parts;
+  }
+
+  // Appends the list of each part to all, after changing each item for its new
+  // place. Returns where they start.
+  template <typename T, typename Part, typename Get, typename Change>
+  static std::vector<int> Join(Vec<T>& all, const std::vector<Part>& parts,
+                               Get get, Change change) {
+    std::vector<int> start = {static_cast<int>(all.size())};
+    for (const Part& part : parts)
+      start.push_back(start.back() + std::invoke(get, part).size());
+    all.resize_nofill(start.back());
+    for_each_n(autoPolicy(all.size() - start[0]), countAt(0_uz), parts.size(),
+               [&](size_t i) {
+                 int next = start[i];
+                 for (const T& item : std::invoke(get, parts[i]))
+                   all[next++] = change(item, i);
+               });
+    return start;
+  }
+
+  // Runs f(i, added) for each i < n and appends everything that was added, as
+  // if they had run one after the other.
+  template <typename F>
+  void AddAll(size_t n, size_t chunkSize, F f) {
+    const auto parts = InChunks<Added>(
+        n, chunkSize, [&f](size_t begin, size_t end, Added& added) {
+          for (size_t i = begin; i < end; ++i) f(i, added);
+        });
+    if (IsCancelled(ctx_)) return;
+    const int numPoint = points_.size();
+    const int numSeg = segs_.size();
+    const auto pointStart = Join(points_, parts, &Added::points,
+                                 [](const Point& p, size_t) { return p; });
+    const auto point = [&](int p, size_t part) {
+      return p < numPoint ? p : p - numPoint + pointStart[part];
+    };
+    const auto segStart =
+        Join(segs_, parts, &Added::segs, [&](const Segment& s, size_t i) {
+          return Segment{point(s.p0, i), point(s.p1, i), s.f, s.g};
+        });
+    const auto seg = [&](int s, size_t part) {
+      return s < numSeg ? s : s - numSeg + segStart[part];
+    };
+    Join(refs_, parts, &Added::refs, [&](const Ref& r, size_t i) {
+      return Ref{r.facet, seg(r.seg, i), point(r.p0, i), point(r.p1, i), r.cut};
+    });
+    Join(inserts_, parts, &Added::inserts,
+         [&](const std::pair<int, int>& p, size_t i) {
+           return std::make_pair(seg(p.first, i), point(p.second, i));
+         });
+    Join(equal_, parts, &Added::equal,
+         [&](const std::pair<int, int>& p, size_t i) {
+           return std::make_pair(point(p.first, i), point(p.second, i));
+         });
+  }
+
+  int Store(const Point& p, Added& added) const {
+    added.points.push_back(p);
+    return points_.size() + added.points.size() - 1;
+  }
+
+  const Point& GetPoint(int p, const Added& added) const {
+    const int num = points_.size();
+    return p < num ? points_[p] : added.points[p - num];
+  }
+
+  void Insert(int facet, int edge, int point, Added& added) const {
+    if (edge >= 0 && edge < kCorner)
+      added.inserts.push_back({facets_[facet].seg[edge], point});
+  }
+
+  static void Touch(int facet, int point, Added& added) {
+    added.refs.push_back({facet, -1, point, point, -1});
+  }
+
+  // Remember that two points are the same.
+  static void Unite(int p, int q, Added& added) {
+    if (p != q) added.equal.push_back({p, q});
+  }
 
   // ---------------------------------------------------------------- Facets
 
@@ -271,58 +414,105 @@ class Convolution {
     return out;
   }
 
-  struct PosHash {
-    size_t operator()(const vec3& v) const {
-      const auto i = ToInt(v);
-      return hash64bit(i.x.w[0] + hash64bit(i.y.w[0] + hash64bit(i.z.w[0])));
-    }
-  };
-  struct PairHash {
-    size_t operator()(const std::pair<int, int>& p) const {
-      return hash64bit((static_cast<uint64_t>(p.first) << 32) |
-                       static_cast<uint32_t>(p.second));
-    }
-  };
-  std::unordered_map<vec3, int, PosHash> sumPoint_;
-  std::unordered_map<std::pair<int, int>, int, PairHash> sumEdge_;
-
-  void AddFacet(const std::array<vec3, 4>& corner, int n) {
-    const auto normal =
-        Cross(ToInt(corner[1] - corner[0]), ToInt(corner[2] - corner[0]));
-    if (!Sign(normal.x) && !Sign(normal.y) && !Sign(normal.z)) return;
-    Facet f;
-    f.n = n;
-    for (int i = 0; i < n; ++i) {
-      const auto it = sumPoint_.try_emplace(corner[i], points_.size());
-      if (it.second) {
-        points_.emplace_back();
-        points_.back().pos = ToApprox(corner[i]);
-      }
-      f.vert[i] = it.first->second;
-    }
-    for (int i = 0; i < n; ++i) {
-      const int p = f.vert[i];
-      const int q = f.vert[(i + 1) % n];
-      const auto it = sumEdge_.try_emplace(std::minmax(p, q), segs_.size());
-      if (it.second) segs_.push_back({std::min(p, q), std::max(p, q)});
-      f.seg[i] = it.first->second;
-    }
-    facets_.push_back(f);
-    Plane plane;
-    plane.exactN = normal;
-    plane.exactD = Dot(normal, ToInt(corner[0]));
-    plane.n = {Rounded(normal.x), Rounded(normal.y), Rounded(normal.z)};
-    plane.origin = ToApprox(corner[0]);
-    planes_.push_back(plane);
+  static uint64_t Hash(const vec3& v) {
+    const auto i = ToInt(v);
+    return hash64bit(i.x.w[0] + hash64bit(i.y.w[0] + hash64bit(i.z.w[0])));
   }
 
-  // Facets of P plus verts of Q. The verts of Q are turned by turn.
-  void AddFacetVert(const Operand& P, const Operand& Q, vec3 turn) {
+  static uint64_t Hash(const std::array<int, 4>& v) {
+    const auto pack = [](int a, int b) {
+      return (static_cast<uint64_t>(a) << 32) | static_cast<uint32_t>(b);
+    };
+    return hash64bit(pack(v[0], v[1]) + hash64bit(pack(v[2], v[3])));
+  }
+
+  // Numbers different keys in the order they first occur, and returns the
+  // number of each key. Calls add for those that are new.
+  template <typename Key, typename F>
+  static Vec<int> Number(const Vec<Key>& key, F add) {
+    Vec<int> id = FirstEqual(key, [](const Key& k) { return Hash(k); });
+    int num = 0;
+    for (int i = 0; i < static_cast<int>(id.size()); ++i) {
+      if (id[i] == i) {
+        add(i);
+        id[i] = num++;
+      } else {
+        id[i] = id[id[i]];
+      }
+    }
+    return id;
+  }
+
+  // Adds a polygon unless it has no area.
+  static void AddPolygon(const Polygon& p, std::vector<Polygon>& list) {
+    const auto n = Normal(p);
+    if (Sign(n.x) || Sign(n.y) || Sign(n.z)) list.push_back(p);
+  }
+
+  static Vec3<Int<2>> Normal(const Polygon& p) {
+    return Cross(ToInt(p.corner[1] - p.corner[0]),
+                 ToInt(p.corner[2] - p.corner[0]));
+  }
+
+  // Makes a facet of each polygon, but only one of equal ones.
+  void SetFacets(const Vec<Polygon>& polygon) {
+    const size_t num = polygon.size();
+    const auto policy = autoPolicy(num, 1e3);
+    // Triangles repeat their first corner and edge to fill the fourth place.
+    Vec<vec3> pos(4 * num);
+    for_each_n(policy, countAt(0_uz), num, [&](size_t i) {
+      for (int j : {0, 1, 2, 3})
+        pos[4 * i + j] = polygon[i].corner[j < polygon[i].n ? j : 0];
+    });
+    const Vec<int> vert = Number(pos, [&](int i) {
+      Point p;
+      p.pos = ToApprox(pos[i]);
+      points_.push_back(p);
+    });
+    Vec<std::array<int, 4>> ends(4 * num), key(num);
+    for_each_n(policy, countAt(0_uz), num, [&](size_t i) {
+      const int n = polygon[i].n;
+      const int* v = &vert[4 * i];
+      for (int j : {0, 1, 2, 3}) {
+        const int k = j < n ? j : 0;
+        const auto end = std::minmax(v[k], v[(k + 1) % n]);
+        ends[4 * i + j] = {end.first, end.second, 0, 0};
+      }
+      const int first = std::min_element(v, v + n) - v;
+      key[i] = {-1, -1, -1, -1};
+      for (int j = 0; j < n; ++j) key[i][j] = v[(first + j) % n];
+    });
+    const Vec<int> seg =
+        Number(ends, [&](int i) { segs_.push_back({ends[i][0], ends[i][1]}); });
+    std::vector<int> keep;
+    Number(key, [&](int i) { keep.push_back(i); });
+    facets_.resize_nofill(keep.size());
+    planes_.resize_nofill(keep.size());
+    for_each_n(policy, countAt(0_uz), keep.size(), [&](size_t i) {
+      const Polygon& p = polygon[keep[i]];
+      facets_[i].n = p.n;
+      for (int j : {0, 1, 2, 3}) {
+        facets_[i].vert[j] = vert[4 * keep[i] + j];
+        facets_[i].seg[j] = seg[4 * keep[i] + j];
+      }
+      Plane& plane = planes_[i];
+      plane.exactN = Normal(p);
+      plane.exactD = Dot(plane.exactN, ToInt(p.corner[0]));
+      plane.n = {Rounded(plane.exactN.x), Rounded(plane.exactN.y),
+                 Rounded(plane.exactN.z)};
+      plane.origin = ToApprox(p.corner[0]);
+    });
+  }
+
+  // Some facets of P plus verts of Q. The verts of Q are turned by turn.
+  static void AddFacetVert(const Operand& P, const Operand& Q, vec3 turn,
+                           size_t begin, size_t end,
+                           std::vector<Polygon>& out) {
     std::vector<double> dot(Q.pos.size());
     std::vector<char> flags(Q.pos.size());
     enum { kNotMax = 1, kNotMin = 2, kHasLower = 4, kHasHigher = 8 };
-    for (const ivec3& t : P.tri) {
-      if (IsCancelled(ctx_)) return;
+    for (size_t tri = begin; tri < end; ++tri) {
+      const ivec3& t = P.tri[tri];
       const vec3 e0 = P.pos[t[1]] - P.pos[t[0]];
       const vec3 e1 = P.pos[t[2]] - P.pos[t[0]];
       const vec3 n = la::cross(e0, e1);
@@ -354,33 +544,43 @@ class Convolution {
         flags[high] |= isTie ? kNotMin : kNotMin | kHasLower;
       }
       for (size_t i = 0; i < Q.pos.size(); ++i) {
-        std::array<vec3, 4> corner;
-        for (int j : {0, 1, 2}) corner[j] = P.pos[t[j]] + Q.pos[i];
+        Polygon p = {3, {}};
+        for (int j : {0, 1, 2}) p.corner[j] = P.pos[t[j]] + Q.pos[i];
         // A sheet needs something below the vert to sweep.
         if (!(flags[i] & kNotMax) && (P.isSolid || (flags[i] & kHasLower)))
-          AddFacet(corner, 3);
-        std::swap(corner[1], corner[2]);
+          AddPolygon(p, out);
+        std::swap(p.corner[1], p.corner[2]);
         if (!P.isSolid && !(flags[i] & kNotMin) && (flags[i] & kHasHigher))
-          AddFacet(corner, 3);
+          AddPolygon(p, out);
       }
     }
   }
 
-  void AddEdgeEdge() {
-    // Vectors along each edge of B and to its neighbors, by coordinate.
-    const size_t numB = B_.edge.size();
+  // Vectors along each edge and to its neighbors, by coordinate.
+  struct EdgeVectors {
     std::vector<double> vec[9];
-    double maxB = 0, maxOB = 0;
-    for (const auto& g : B_.edge) {
-      const vec3 b = B_.pos[g.a];
-      const vec3 v[3] = {B_.pos[g.b] - b, B_.pos[g.o0] - b, B_.pos[g.o1] - b};
-      for (int i = 0; i < 9; ++i) vec[i].push_back(v[i / 3][i % 3]);
-      maxB = std::max(maxB, la::maxelem(la::abs(v[0])));
-      for (int i : {1, 2}) maxOB = std::max(maxOB, la::maxelem(la::abs(v[i])));
+    double max = 0, maxO = 0;
+
+    EdgeVectors(const Operand& P) {
+      for (const auto& e : P.edge) {
+        const vec3 a = P.pos[e.a];
+        const vec3 v[3] = {P.pos[e.b] - a, P.pos[e.o0] - a, P.pos[e.o1] - a};
+        for (int i = 0; i < 9; ++i) vec[i].push_back(v[i / 3][i % 3]);
+        max = std::max(max, la::maxelem(la::abs(v[0])));
+        for (int i : {1, 2}) maxO = std::max(maxO, la::maxelem(la::abs(v[i])));
+      }
     }
+  };
+
+  // Some edges of A plus those of B.
+  void AddEdgeEdge(const EdgeVectors& vectorsB, size_t begin, size_t end,
+                   std::vector<Polygon>& out) const {
+    const size_t numB = B_.edge.size();
+    const auto& vec = vectorsB.vec;
+    const double maxB = vectorsB.max, maxOB = vectorsB.maxO;
     std::vector<char> maybe(numB);
-    for (const auto& e : A_.edge) {
-      if (IsCancelled(ctx_)) return;
+    for (size_t i = begin; i < end; ++i) {
+      const auto& e = A_.edge[i];
       if (A_.isSolid && !e.isConvex) continue;
       const vec3 a = A_.pos[e.a];
       const vec3 da = A_.pos[e.b] - a;
@@ -446,40 +646,33 @@ class Convolution {
         if (!agrees(ob[0], maxOB, false) || !agrees(ob[1], maxOB, false))
           continue;
         if (!isStrict) continue;
-        std::array<vec3, 4> corner = {a + b, a + da + b, a + da + b + db,
-                                      a + b + db};
-        if (side > 0) std::swap(corner[1], corner[3]);
-        AddFacet(corner, 4);
+        Polygon p = {4, {a + b, a + da + b, a + da + b + db, a + b + db}};
+        if (side > 0) std::swap(p.corner[1], p.corner[3]);
+        AddPolygon(p, out);
       }
     }
   }
 
   void MakeFacets() {
-    AddFacetVert(A_, B_, kTurn);
-    AddFacetVert(B_, A_, -kTurn);
-    AddEdgeEdge();
-    // Keep one of each set of equal facets.
-    std::vector<std::array<int, 5>> key(facets_.size());
-    for (size_t i = 0; i < facets_.size(); ++i) {
-      const Facet& f = facets_[i];
-      const int first = std::min_element(f.vert.begin(), f.vert.begin() + f.n) -
-                        f.vert.begin();
-      key[i] = {-1, -1, -1, -1, static_cast<int>(i)};
-      for (int j = 0; j < f.n; ++j) key[i][j] = f.vert[(first + j) % f.n];
-    }
-    std::sort(key.begin(), key.end());
-    std::vector<int> keep;
-    for (size_t i = 0; i < key.size(); ++i)
-      if (i == 0 ||
-          !std::equal(key[i].begin(), key[i].begin() + 4, key[i - 1].begin()))
-        keep.push_back(key[i][4]);
-    std::sort(keep.begin(), keep.end());
-    for (size_t i = 0; i < keep.size(); ++i) {
-      facets_[i] = facets_[keep[i]];
-      planes_[i] = planes_[keep[i]];
-    }
-    facets_.resize(keep.size());
-    planes_.resize(keep.size());
+    Vec<Polygon> polygon;
+    using Part = std::vector<Polygon>;
+    const auto add = [&](size_t n, size_t work, auto f) {
+      Join(
+          polygon, InChunks<Part>(n, 1 + 2000 / (64 + work), f),
+          [](const Part& p) -> auto& { return p; },
+          [](const Polygon& p, size_t) { return p; });
+    };
+    add(A_.tri.size(), B_.edge.size(), [&](size_t begin, size_t end, Part& p) {
+      AddFacetVert(A_, B_, kTurn, begin, end, p);
+    });
+    add(B_.tri.size(), A_.edge.size(), [&](size_t begin, size_t end, Part& p) {
+      AddFacetVert(B_, A_, -kTurn, begin, end, p);
+    });
+    const EdgeVectors vectorsB(B_);
+    add(A_.edge.size(), B_.edge.size(), [&](size_t begin, size_t end, Part& p) {
+      AddEdgeEdge(vectorsB, begin, end, p);
+    });
+    if (!IsCancelled(ctx_)) SetFacets(polygon);
   }
 
   // ------------------------------------------------------------ Predicates
@@ -547,11 +740,6 @@ class Convolution {
       h.x = {zero - h.x.x, zero - h.x.y, zero - h.x.z};
     }
     return h;
-  }
-
-  int Store(const Point& p) {
-    points_.push_back(p);
-    return points_.size() - 1;
   }
 
   // Replace a position that is worse than a few grid steps.
@@ -639,26 +827,13 @@ class Convolution {
     return Sign(h.x[axis] * k.w - k.x[axis] * h.w);
   }
 
-  int Find(int p) {
-    while (parent_[p] != p) p = parent_[p] = parent_[parent_[p]];
-    return p;
-  }
-
-  // Remember that two points are the same.
-  std::vector<std::pair<int, int>> equal_;
-  void Unite(int p, int q) {
-    if (p != q) equal_.push_back({p, q});
-  }
-
   // The direction of a segment from its first point to the last.
-  Vec3<Approx> Direction(int seg) const {
-    const Segment& s = segs_[seg];
+  Vec3<Approx> Direction(const Segment& s) const {
     if (s.f < 0) return points_[s.p1].pos - points_[s.p0].pos;
     return Cross(planes_[s.f].n, planes_[s.g].n);
   }
 
-  Vec3<Int<4>> ExactDirection(int seg) const {
-    const Segment& s = segs_[seg];
+  Vec3<Int<4>> ExactDirection(const Segment& s) const {
     if (s.f < 0)
       return Resize<4>(
           ToInt(Value(points_[s.p1].pos) - Value(points_[s.p0].pos)));
@@ -667,12 +842,12 @@ class Convolution {
 
   // The axis to sort the points of a segment by, and its direction along it.
   // Its points can be too close to each other to tell.
-  int MainAxis(int seg, int& flip) const {
-    const auto approx = Direction(seg);
+  int MainAxis(const Segment& s, int& flip) const {
+    const auto approx = Direction(s);
     int axis = MaxAxis(Value(approx));
     int sign = Sign(approx[axis]);
     if (sign == 0) {
-      const auto exact = ExactDirection(seg);
+      const auto exact = ExactDirection(s);
       axis = MaxAxis({ToDouble(exact.x), ToDouble(exact.y), ToDouble(exact.z)});
       sign = Sign(exact[axis]);
     }
@@ -691,7 +866,7 @@ class Convolution {
     int edge[2];  // or kCorner
   };
 
-  Chord GetChord(int facet, const std::array<int, 4>& side, int plane) {
+  Chord GetChord(int facet, const std::array<int, 4>& side, int plane) const {
     const Facet& f = facets_[facet];
     Chord c;
     int corner[2] = {-1, -1};
@@ -719,16 +894,7 @@ class Convolution {
     return c;
   }
 
-  void Insert(int facet, int edge, int point) {
-    if (edge >= 0 && edge < kCorner)
-      inserts_.push_back({facets_[facet].seg[edge], point});
-  }
-
-  void Touch(int facet, int point) {
-    refs_.push_back({facet, -1, point, point, -1});
-  }
-
-  void CrossPair(int f, int g) {
+  void CrossPair(int f, int g, Added& added) const {
     const int id[2] = {f, g};
     std::array<int, 4> side[2];
     for (int k : {0, 1}) {
@@ -745,7 +911,7 @@ class Convolution {
       }
       if (numPos == G.n || numNeg == G.n) return;
       if (numPos + numNeg == 0) {
-        CrossCoplanar(f, g);
+        CrossCoplanar(f, g, added);
         return;
       }
     }
@@ -756,8 +922,7 @@ class Convolution {
       return;
     if (c[0].size == 1 && c[1].size == 1 && c[0].id[0] == c[1].id[0]) return;
 
-    const int s = segs_.size();
-    segs_.push_back({-1, -1, f, g});
+    Segment s = {-1, -1, f, g};
     int flip;
     const int axis = MainAxis(s, flip);
     const auto compare = [&](int k, int end, int k1, int end1) {
@@ -774,42 +939,44 @@ class Convolution {
     const int order[2] = {compare(0, 0, 1, 0), -compare(0, 1, 1, 1)};
     const int last[2] = {order[0] >= 0 ? 0 : 1, order[1] >= 0 ? 0 : 1};
     const int length = compare(last[1], 1, last[0], 0);
-    if (length <= 0) segs_.pop_back();
     if (length < 0) return;
     const auto store = [&](int k, int end) {
       int& id = c[k].id[end];
-      if (id < 0) id = Store(c[k].point[end]);
+      if (id < 0) id = Store(c[k].point[end], added);
       return id;
     };
     int point[2];
     int edge[2][2];  // end, facet
     for (int end : {0, 1}) {
       point[end] = store(last[end], end);
-      if (order[end] == 0) Unite(point[end], store(1, end));
+      if (order[end] == 0) Unite(point[end], store(1, end), added);
       edge[end][0] = order[end] >= 0 ? c[0].edge[end] : c[0].along;
       edge[end][1] = order[end] <= 0 ? c[1].edge[end] : c[1].along;
     }
     if (length == 0) {
-      Unite(point[0], point[1]);
+      Unite(point[0], point[1], added);
       for (int k : {0, 1}) {
         // One of the two ends knows which edge it is.
         const int e = edge[0][k] != c[k].along ? edge[0][k] : edge[1][k];
-        Insert(id[k], e, point[0]);
-        if (e != kCorner) Touch(id[k], point[0]);
+        Insert(id[k], e, point[0], added);
+        if (e != kCorner) Touch(id[k], point[0], added);
       }
       return;
     }
     for (int end : {0, 1})
-      for (int k : {0, 1}) Insert(id[k], edge[end][k], point[end]);
-    segs_[s].p0 = point[0];
-    segs_[s].p1 = point[1];
-    refs_.push_back({f, s, point[0], point[1], g});
-    refs_.push_back({g, s, point[0], point[1], f});
+      for (int k : {0, 1}) Insert(id[k], edge[end][k], point[end], added);
+    s.p0 = point[0];
+    s.p1 = point[1];
+    const int seg = segs_.size() + added.segs.size();
+    added.segs.push_back(s);
+    added.refs.push_back({f, seg, s.p0, s.p1, g});
+    added.refs.push_back({g, seg, s.p0, s.p1, f});
   }
 
   // Coplanar facets on both sides of the line of edge i of F, of which corners
   // are on that line if side is 0.
-  void TouchCoplanar(int f, int i, int g, const int side[4]) {
+  void TouchCoplanar(int f, int i, int g, const int side[4],
+                     Added& added) const {
     const Facet& F = facets_[f];
     const Facet& G = facets_[g];
     const int end[2] = {F.vert[i], F.vert[(i + 1) % F.n]};
@@ -817,8 +984,8 @@ class Convolution {
       if (p == q0 || p == q1) return;
       const int axis = MaxAxis(Value(points_[q1].pos - points_[q0].pos));
       if (Compare(p, q0, axis) == Compare(p, q1, axis)) return;
-      Insert(facet, edge, p);
-      Touch(facet, p);
+      Insert(facet, edge, p, added);
+      Touch(facet, p, added);
     };
     for (int j = 0; j < G.n; ++j) {
       if (side[j] != 0) continue;
@@ -829,7 +996,7 @@ class Convolution {
     }
   }
 
-  void CrossCoplanar(int f, int g) {
+  void CrossCoplanar(int f, int g, Added& added) const {
     const int id[2] = {f, g};
     // side[k][i][j]: of corner j of the other facet to edge i of facet k.
     int side[2][4][4];
@@ -848,7 +1015,7 @@ class Convolution {
         }
         if (isApart) return;
         if (!isOver) {
-          TouchCoplanar(id[k], i, id[1 - k], side[k][i]);
+          TouchCoplanar(id[k], i, id[1 - k], side[k][i], added);
           return;
         }
       }
@@ -860,8 +1027,12 @@ class Convolution {
       if (cross[i][j] < 0)
         cross[i][j] = Store(EdgePoint(facets_[f].vert[i],
                                       facets_[f].vert[(i + 1) % facets_[f].n],
-                                      BorderPlane(g, j)));
+                                      BorderPlane(g, j)),
+                            added);
       return cross[i][j];
+    };
+    const auto compare = [&](int p, int q, int axis) {
+      return p == q ? 0 : Compare(GetPoint(p, added), GetPoint(q, added), axis);
     };
     for (int k : {0, 1}) {
       // Clip the edges of G to F.
@@ -908,8 +1079,8 @@ class Convolution {
               }
             }
             const int order =
-                flip * Compare(p, point[end], axis) * (end == 0 ? 1 : -1);
-            if (order == 0) Unite(p, point[end]);
+                flip * compare(p, point[end], axis) * (end == 0 ? 1 : -1);
+            if (order == 0) Unite(p, point[end], added);
             // Prefer the corner if there is a tie.
             if (order > 0 || (order == 0 && e == kCorner)) {
               point[end] = p;
@@ -918,9 +1089,9 @@ class Convolution {
             }
           }
         }
-        const int length = flip * Compare(point[1], point[0], axis);
+        const int length = flip * compare(point[1], point[0], axis);
         if (length < 0) continue;
-        if (length == 0) Unite(point[0], point[1]);
+        if (length == 0) Unite(point[0], point[1], added);
         for (int end : {0, 1}) {
           if (edgeF[end] == -2) {
             // The far end of this edge, where it touches F.
@@ -930,15 +1101,15 @@ class Convolution {
               if (side[k][i][corner] == 0)
                 edgeF[end] = edgeF[end] == kInside ? i : kCorner;
           }
-          Insert(id[k], edgeF[end], point[end]);
-          if (!isCorner[end]) inserts_.push_back({G.seg[j], point[end]});
+          Insert(id[k], edgeF[end], point[end], added);
+          if (!isCorner[end]) added.inserts.push_back({G.seg[j], point[end]});
         }
         if (length == 0) {
-          Touch(id[k], point[0]);
+          Touch(id[k], point[0], added);
           continue;
         }
         if (segs_[G.seg[j]].p0 != G.vert[j]) std::swap(point[0], point[1]);
-        refs_.push_back(
+        added.refs.push_back(
             {id[k], G.seg[j], point[0], point[1], BorderPlane(id[1 - k], j)});
       }
     }
@@ -946,35 +1117,40 @@ class Convolution {
 
   void CrossFacets() {
     const size_t n = facets_.size();
-    std::vector<Box> box(n);
-    Box all;
-    for (size_t i = 0; i < n; ++i) {
+    const auto policy = autoPolicy(n, 1e3);
+    Vec<Box> box(n, Box());
+    for_each_n(policy, countAt(0_uz), n, [&](size_t i) {
       for (int j = 0; j < facets_[i].n; ++j)
         box[i].Union(Value(points_[facets_[i].vert[j]].pos));
-      all = all.Union(box[i]);
-    }
-    std::vector<std::pair<uint32_t, int>> order(n);
-    for (size_t i = 0; i < n; ++i)
+    });
+    Box all;
+    for (const Box& b : box) all = all.Union(b);
+    Vec<std::pair<uint32_t, int>> order(n);
+    for_each_n(policy, countAt(0_uz), n, [&](size_t i) {
       order[i] = {Collider::MortonCode(box[i].Center(), all),
                   static_cast<int>(i)};
-    std::sort(order.begin(), order.end());
+    });
+    manifold::stable_sort(order.begin(), order.end());
     Vec<Box> leafBox(n);
     Vec<uint32_t> morton(n);
-    for (size_t i = 0; i < n; ++i) {
+    for_each_n(policy, countAt(0_uz), n, [&](size_t i) {
       leafBox[i] = box[order[i].second];
       morton[i] = order[i].first;
-    }
+    });
     const Collider collider(leafBox, morton);
-    auto record = [&](int i, int j) {
-      if (i < j && !IsCancelled(ctx_))
-        CrossPair(order[i].second, order[j].second);
-    };
-    auto recorder = MakeSimpleRecorder(record);
-    collider.Collisions<true>(recorder, leafBox.cview(), false);
+    AddAll(n, 32, [&](size_t i, Added& added) {
+      auto record = [&](int, int j) {
+        if (static_cast<int>(i) < j)
+          CrossPair(order[i].second, order[j].second, added);
+      };
+      auto recorder = MakeSimpleRecorder(record);
+      const Box& query = std::as_const(leafBox)[i];
+      collider.Collisions(recorder, [&](int) { return query; }, 1, false);
+    });
   }
 
   // Split a facet's segments where they meet each other.
-  void CrossRefs(const Ref& s, const Ref& t, int facet) {
+  void CrossRefs(const Ref& s, const Ref& t, Added& added) const {
     const auto same = [&](int p, int q) {
       return p == q || SameRecipe(points_[p], points_[q]);
     };
@@ -993,9 +1169,9 @@ class Convolution {
       if (side[k][0] * side[k][1] > 0) return;
     }
     if (side[0][0] * side[0][1] < 0 && side[1][0] * side[1][1] < 0) {
-      const int p = Store(PlanePoint(facet, s.cut, t.cut));
-      inserts_.push_back({s.seg, p});
-      inserts_.push_back({t.seg, p});
+      const int p = Store(PlanePoint(s.facet, s.cut, t.cut), added);
+      added.inserts.push_back({s.seg, p});
+      added.inserts.push_back({t.seg, p});
       return;
     }
     for (int k : {0, 1}) {
@@ -1004,100 +1180,100 @@ class Convolution {
       const int p[2] = {ref[k]->p0, ref[k]->p1};
       const int q[2] = {other.p0, other.p1};
       int flip;
-      const int axis = other.seg < 0 ? 0 : MainAxis(other.seg, flip);
+      const int axis = other.seg < 0 ? 0 : MainAxis(segs_[other.seg], flip);
       for (int end : {0, 1}) {
         if (side[k][end] != 0) continue;
         if (isShared[k][end]) {
-          Unite(p[end], q[same(p[end], q[0]) ? 0 : 1]);
+          Unite(p[end], q[same(p[end], q[0]) ? 0 : 1], added);
           continue;
         }
         if (other.seg < 0) continue;
         const int c0 = Compare(p[end], q[0], axis);
         const int c1 = Compare(p[end], q[1], axis);
         if (c0 == 0) {
-          Unite(p[end], q[0]);
+          Unite(p[end], q[0], added);
         } else if (c1 == 0) {
-          Unite(p[end], q[1]);
+          Unite(p[end], q[1], added);
         } else if (c0 != c1) {
-          inserts_.push_back({other.seg, p[end]});
+          added.inserts.push_back({other.seg, p[end]});
         }
       }
     }
   }
 
   void CrossSegments() {
-    std::stable_sort(
+    manifold::stable_sort(
         refs_.begin(), refs_.end(),
         [](const Ref& a, const Ref& b) { return a.facet < b.facet; });
-    std::vector<Box> box;
-    for (size_t i = 0; i < refs_.size();) {
-      size_t end = i;
-      box.clear();
-      for (; end < refs_.size() && refs_[end].facet == refs_[i].facet; ++end) {
-        const auto& p = points_[refs_[end].p0].pos;
-        const auto& q = points_[refs_[end].p1].pos;
-        const double e =
-            2 * std::max({p.x.e, p.y.e, p.z.e, q.x.e, q.y.e, q.z.e, 1.0});
-        Box b(Value(p), Value(q));
-        b.min -= vec3(e);
-        b.max += vec3(e);
-        box.push_back(b);
-      }
-      for (size_t j = i; j < end; ++j)
-        for (size_t k = j + 1; k < end; ++k)
-          if (box[j - i].DoesOverlap(box[k - i]))
-            CrossRefs(refs_[j], refs_[k], refs_[i].facet);
-      i = end;
-    }
+    Vec<Box> box(refs_.size());
+    for_each_n(
+        autoPolicy(box.size()), countAt(0_uz), box.size(), [&](size_t i) {
+          const auto& p = points_[refs_[i].p0].pos;
+          const auto& q = points_[refs_[i].p1].pos;
+          const double e =
+              2 * std::max({p.x.e, p.y.e, p.z.e, q.x.e, q.y.e, q.z.e, 1.0});
+          box[i] = Box(Value(p), Value(q));
+          box[i].min -= vec3(e);
+          box[i].max += vec3(e);
+        });
+    AddAll(refs_.size(), 64, [&](size_t i, Added& added) {
+      for (size_t j = i + 1;
+           j < refs_.size() && refs_[j].facet == refs_[i].facet; ++j)
+        if (box[i].DoesOverlap(box[j])) CrossRefs(refs_[i], refs_[j], added);
+    });
   }
 
   // ------------------------------------------------------------ Arrangement
 
+  // Sorts the points on each segment and finds out which are the same.
   void SplitSegments() {
-    std::sort(inserts_.begin(), inserts_.end());
-    std::vector<std::vector<int>> split;
-    std::vector<int> splitOf(segs_.size(), -1);
-    for (size_t i = 0; i < inserts_.size();) {
-      const int seg = inserts_[i].first;
+    manifold::stable_sort(inserts_.begin(), inserts_.end());
+    const size_t num = segs_.size();
+    const auto policy = autoPolicy(num, 1e3);
+    chain_.resize_nofill(2 * num + inserts_.size());
+    chainStart_.resize_nofill(num + 1);
+    chainEnd_.resize_nofill(num);
+    for (size_t seg = 0, i = 0; seg <= num; ++seg) {
+      while (i < inserts_.size() && inserts_[i].first < static_cast<int>(seg))
+        ++i;
+      chainStart_[seg] = 2 * seg + i;
+    }
+    DisjointSets sets(points_.size());
+    for_each(
+        autoPolicy(equal_.size()), equal_.begin(), equal_.end(),
+        [&](const std::pair<int, int>& e) { sets.unite(e.first, e.second); });
+    for_each_n(policy, countAt(0_uz), num, [&](size_t seg) {
       const Segment& s = segs_[seg];
-      std::vector<int> list = {s.p0, s.p1};
-      for (; i < inserts_.size() && inserts_[i].first == seg; ++i)
-        if (list.back() != inserts_[i].second)
-          list.push_back(inserts_[i].second);
+      int* const begin = chain_.data() + chainStart_[seg];
+      int* end = begin;
+      *end++ = s.p0;
+      *end++ = s.p1;
+      for (size_t i = chainStart_[seg] - 2 * seg;
+           i < chainStart_[seg + 1] - 2 * (seg + 1); ++i)
+        if (end[-1] != inserts_[i].second) *end++ = inserts_[i].second;
+      chainEnd_[seg] = end - chain_.data();
+      if (end - begin == 2) return;
       int flip;
-      const int axis = MainAxis(seg, flip);
-      std::sort(list.begin(), list.end(),
+      const int axis = MainAxis(s, flip);
+      std::sort(begin, end,
                 [&](int p, int q) { return flip * Compare(p, q, axis) < 0; });
-      for (size_t k = 1; k < list.size(); ++k)
-        if (Compare(list[k - 1], list[k], axis) == 0)
-          Unite(list[k - 1], list[k]);
-      splitOf[seg] = split.size();
-      split.push_back(std::move(list));
+      for (int* p = begin + 1; p < end; ++p)
+        if (Compare(p[-1], p[0], axis) == 0) sets.unite(p[-1], p[0]);
+    });
+    // Keep the lowest, since sums are exact and come first.
+    same_.resize_nofill(points_.size());
+    Vec<int> lowest(points_.size(), -1);
+    for (size_t p = 0; p < points_.size(); ++p) {
+      int& low = lowest[sets.find(p)];
+      if (low < 0) low = p;
+      same_[p] = low;
     }
-    parent_.resize(points_.size());
-    std::iota(parent_.begin(), parent_.end(), 0);
-    for (const auto& e : equal_) {
-      const int p = Find(e.first);
-      const int q = Find(e.second);
-      // Keep the lowest, since sums are exact and come first.
-      parent_[std::max(p, q)] = std::min(p, q);
-    }
-    chainStart_.reserve(segs_.size() + 1);
-    for (size_t seg = 0; seg < segs_.size(); ++seg) {
-      chainStart_.push_back(chain_.size());
-      if (splitOf[seg] < 0) {
-        chain_.push_back(Find(segs_[seg].p0));
-        chain_.push_back(Find(segs_[seg].p1));
-      } else {
-        for (int p : split[splitOf[seg]]) {
-          p = Find(p);
-          if (static_cast<int>(chain_.size()) == chainStart_.back() ||
-              chain_.back() != p)
-            chain_.push_back(p);
-        }
-      }
-    }
-    chainStart_.push_back(chain_.size());
+    for_each_n(policy, countAt(0_uz), num, [&](size_t seg) {
+      int* const begin = chain_.data() + chainStart_[seg];
+      int* const end = chain_.data() + chainEnd_[seg];
+      for (int* p = begin; p < end; ++p) *p = same_[*p];
+      chainEnd_[seg] = std::unique(begin, end) - chain_.data();
+    });
   }
 
   // Sign of the turn from one half edge to another in their facet.
@@ -1108,90 +1284,120 @@ class Convolution {
     const int flip =
         (n[axis].v > 0 ? 1 : -1) * (a.forward ? 1 : -1) * (b.forward ? 1 : -1);
     const int i = (axis + 1) % 3, j = (axis + 2) % 3;
-    const auto da = Direction(a.seg), db = Direction(b.seg);
+    const Segment &s = segs_[a.seg], &t = segs_[b.seg];
+    const auto da = Direction(s), db = Direction(t);
     int sign = Sign(da[i] * db[j] - da[j] * db[i]);
     if (sign == 0) {
-      const auto ea = ExactDirection(a.seg), eb = ExactDirection(b.seg);
+      const auto ea = ExactDirection(s), eb = ExactDirection(t);
       sign = Sign(ea[i] * eb[j] - ea[j] * eb[i]);
     }
     return flip * sign;
   }
 
+  struct Traced {
+    std::vector<Half> half;
+    int numLoop = 0;
+  };
+
   // Trace the boundaries of the cells of each facet.
   void TraceLoops() {
-    std::vector<Half> list;
-    size_t r = 0;
-    for (int f = 0; f < static_cast<int>(facets_.size()); ++f) {
-      const Facet& F = facets_[f];
-      const int first = half_.size();
-      for (int i = 0; i < F.n; ++i) {
-        const int seg = F.seg[i];
-        const bool forward = segs_[seg].p0 == F.vert[i];
-        const int begin = chainStart_[seg];
-        const int size = chainStart_[seg + 1] - begin - 1;
-        for (int k = 0; k < size; ++k) {
-          const int j = forward ? begin + k : begin + size - k;
-          Half h = {chain_[j], chain_[forward ? j + 1 : j - 1], f, seg,
-                    forward};
-          h.next = half_.size() + 1;
-          half_.push_back(h);
-        }
-      }
-      const int numBorder = half_.size() - first;
-      half_.back().next = first;
+    const auto parts = InChunks<Traced>(
+        facets_.size(), 64, [&](size_t begin, size_t end, Traced& out) {
+          size_t r =
+              std::lower_bound(
+                  refs_.begin(), refs_.end(), static_cast<int>(begin),
+                  [](const Ref& ref, int facet) { return ref.facet < facet; }) -
+              refs_.begin();
+          for (int f = begin; f < static_cast<int>(end); ++f) {
+            const size_t first = r;
+            while (r < refs_.size() && refs_[r].facet == f) ++r;
+            TraceFacet(f, first, r, out);
+          }
+        });
+    std::vector<int> loopStart = {0};
+    for (const Traced& t : parts)
+      loopStart.push_back(loopStart.back() + t.numLoop);
+    numLoop_ = loopStart.back();
+    std::vector<int> halfStart = {0};
+    for (const Traced& t : parts)
+      halfStart.push_back(halfStart.back() + t.half.size());
+    Join(half_, parts, &Traced::half, [&](Half h, size_t i) {
+      h.next += halfStart[i];
+      h.loop += loopStart[i];
+      return h;
+    });
+  }
 
-      list.clear();
-      for (; r < refs_.size() && refs_[r].facet == f; ++r) {
-        const Ref& ref = refs_[r];
-        if (ref.seg < 0) continue;
-        int k = chainStart_[ref.seg];
-        const int p0 = Find(ref.p0), p1 = Find(ref.p1);
-        while (chain_[k] != p0) ++k;
-        for (; chain_[k] != p1; ++k)
-          list.push_back({chain_[k], chain_[k + 1], f, ref.seg, true});
+  void TraceFacet(int f, size_t firstRef, size_t endRef, Traced& out) const {
+    const Facet& F = facets_[f];
+    std::vector<Half>& half = out.half;
+    const int first = half.size();
+    for (int i = 0; i < F.n; ++i) {
+      const int seg = F.seg[i];
+      const bool forward = segs_[seg].p0 == F.vert[i];
+      const int begin = chainStart_[seg];
+      const int size = chainEnd_[seg] - begin - 1;
+      for (int k = 0; k < size; ++k) {
+        const int j = forward ? begin + k : begin + size - k;
+        Half h = {chain_[j], chain_[forward ? j + 1 : j - 1], f, seg, forward};
+        h.next = half.size() + 1;
+        half.push_back(h);
       }
-      if (!list.empty()) {
-        // Drop the pieces that are on the border or doubled.
-        const auto key = [](const Half& h) {
-          return std::minmax(h.start, h.end);
-        };
-        const auto less = [&](const Half& a, const Half& b) {
-          return key(a) < key(b);
-        };
-        std::sort(list.begin(), list.end(), less);
-        std::vector<std::pair<int, int>> border;
-        for (int i = 0; i < numBorder; ++i)
-          border.push_back(key(half_[first + i]));
-        std::sort(border.begin(), border.end());
-        for (size_t i = 0; i < list.size(); ++i) {
-          if (i > 0 && key(list[i]) == key(list[i - 1])) continue;
-          if (std::binary_search(border.begin(), border.end(),
-                                 std::pair<int, int>(key(list[i]))))
-            continue;
-          half_.push_back(list[i]);
-          Half back = list[i];
-          std::swap(back.start, back.end);
-          back.forward = false;
-          half_.push_back(back);
-        }
-        if (static_cast<int>(half_.size()) > first + numBorder)
-          Link(first, numBorder);
+    }
+    const int numBorder = half.size() - first;
+    half.back().next = first;
+
+    std::vector<Half> list;
+    for (size_t r = firstRef; r < endRef; ++r) {
+      const Ref& ref = refs_[r];
+      if (ref.seg < 0) continue;
+      int k = chainStart_[ref.seg];
+      const int p0 = same_[ref.p0], p1 = same_[ref.p1];
+      while (chain_[k] != p0) ++k;
+      for (; chain_[k] != p1; ++k)
+        list.push_back({chain_[k], chain_[k + 1], f, ref.seg, true});
+    }
+    if (!list.empty()) {
+      // Drop the pieces that are on the border or doubled.
+      const auto key = [](const Half& h) {
+        return std::minmax(h.start, h.end);
+      };
+      const auto less = [&](const Half& a, const Half& b) {
+        return key(a) < key(b);
+      };
+      std::sort(list.begin(), list.end(), less);
+      std::vector<std::pair<int, int>> border;
+      for (int i = 0; i < numBorder; ++i)
+        border.push_back(key(half[first + i]));
+      std::sort(border.begin(), border.end());
+      for (size_t i = 0; i < list.size(); ++i) {
+        if (i > 0 && key(list[i]) == key(list[i - 1])) continue;
+        if (std::binary_search(border.begin(), border.end(),
+                               std::pair<int, int>(key(list[i]))))
+          continue;
+        half.push_back(list[i]);
+        Half back = list[i];
+        std::swap(back.start, back.end);
+        back.forward = false;
+        half.push_back(back);
       }
-      for (int h = first; h < static_cast<int>(half_.size()); ++h) {
-        if (half_[h].loop >= 0) continue;
-        for (int i = h; half_[i].loop < 0; i = half_[i].next)
-          half_[i].loop = numLoop_;
-        ++numLoop_;
-      }
+      if (static_cast<int>(half.size()) > first + numBorder)
+        Link(half, first, numBorder);
+    }
+    for (int h = first; h < static_cast<int>(half.size()); ++h) {
+      if (half[h].loop >= 0) continue;
+      for (int i = h; half[i].loop < 0; i = half[i].next)
+        half[i].loop = out.numLoop;
+      ++out.numLoop;
     }
   }
 
   // Set next for a facet with inner edges, which follow the border in pairs.
-  void Link(int first, int numBorder) {
-    std::vector<int> out(half_.size() - first);
+  void Link(std::vector<Half>& half, int first, int numBorder) const {
+    std::vector<int> out(half.size() - first);
     std::iota(out.begin(), out.end(), first);
     std::sort(out.begin(), out.end(), [&](int a, int b) {
-      return std::tie(half_[a].start, a) < std::tie(half_[b].start, b);
+      return std::tie(half[a].start, a) < std::tie(half[b].start, b);
     });
     const auto isBorder = [&](int h) { return h < first + numBorder; };
     const auto reverse = [&](int h) {
@@ -1199,30 +1405,30 @@ class Convolution {
     };
     for (size_t i = 0; i < out.size();) {
       size_t end = i + 1;
-      while (end < out.size() && half_[out[end]].start == half_[out[i]].start)
+      while (end < out.size() && half[out[end]].start == half[out[i]].start)
         ++end;
       // Counter-clockwise from the first, which is on the border if any is.
-      const Half& ref = half_[out[i]];
+      const Half& ref = half[out[i]];
       if (end - i > 2 || (end - i == 2 && isBorder(out[i]))) {
         std::vector<std::pair<int, int>> order;  // half turn, half
         for (size_t k = i + 1; k < end; ++k)
-          order.push_back({Turn(ref, half_[out[k]]), out[k]});
+          order.push_back({Turn(ref, half[out[k]]), out[k]});
         std::sort(
             order.begin(), order.end(), [&](const auto& a, const auto& b) {
               if (a.first != b.first) return a.first > b.first;
-              return a.first != 0 && Turn(half_[a.second], half_[b.second]) > 0;
+              return a.first != 0 && Turn(half[a.second], half[b.second]) > 0;
             });
         for (size_t k = i + 1; k < end; ++k) out[k] = order[k - i - 1].second;
       }
       if (isBorder(out[i])) {
         // The border comes in after the last one.
         const int prev = out[i] == first ? first + numBorder - 1 : out[i] - 1;
-        half_[prev].next = out[end - 1];
+        half[prev].next = out[end - 1];
       } else {
-        half_[reverse(out[i])].next = out[end - 1];
+        half[reverse(out[i])].next = out[end - 1];
       }
       for (size_t k = i + 1; k < end; ++k)
-        half_[reverse(out[k])].next = out[k - 1];
+        half[reverse(out[k])].next = out[k - 1];
       i = end;
     }
   }
@@ -1239,9 +1445,9 @@ class Convolution {
     if (s.g == a.facet && s.f == b.facet) return -flip;
     const Plane& P = planes_[a.facet];
     const Plane& Q = planes_[b.facet];
-    int sign = Sign(Dot(Cross(P.n, Q.n), Direction(seg)));
+    int sign = Sign(Dot(Cross(P.n, Q.n), Direction(s)));
     if (sign == 0)
-      sign = Sign(Dot(Cross(P.exactN, Q.exactN), ExactDirection(seg)));
+      sign = Sign(Dot(Cross(P.exactN, Q.exactN), ExactDirection(s)));
     return flip * sign;
   }
 
@@ -1253,42 +1459,42 @@ class Convolution {
     return sign > 0;
   }
 
-  std::vector<char> isInner_;  // by loop
-
   void PairHalves() {
-    isInner_.assign(numLoop_, false);
     // Group by the lower vert, then by the other one.
-    std::vector<int> begin(points_.size() + 1);
-    for (const Half& h : half_) ++begin[std::min(h.start, h.end) + 1];
-    for (size_t i = 1; i < begin.size(); ++i) begin[i] += begin[i - 1];
-    std::vector<std::pair<int, int>> order(half_.size());
-    std::vector<int> next = begin;
-    for (size_t i = 0; i < half_.size(); ++i) {
+    const size_t numPoint = points_.size();
+    const auto policy = autoPolicy(half_.size());
+    Vec<int> begin(numPoint + 1, 0);
+    for_each(policy, half_.begin(), half_.end(), [&](const Half& h) {
+      AtomicAdd(begin[std::min(h.start, h.end) + 1], 1);
+    });
+    manifold::inclusive_scan(begin.begin(), begin.end(), begin.begin());
+    Vec<std::pair<int, int>> order(half_.size());
+    Vec<int> next = begin;
+    for_each_n(policy, countAt(0_uz), half_.size(), [&](size_t i) {
       const auto ends = std::minmax(half_[i].start, half_[i].end);
-      order[next[ends.first]++] = {ends.second, static_cast<int>(i)};
-    }
-    std::vector<int> list;
-    for (size_t v = 0; v < points_.size(); ++v) {
+      order[AtomicAdd(next[ends.first], 1)] = {ends.second,
+                                               static_cast<int>(i)};
+    });
+    for_each_n(policy, countAt(0_uz), numPoint, [&](size_t v) {
       std::sort(order.begin() + begin[v], order.begin() + begin[v + 1]);
       for (int i = begin[v]; i < begin[v + 1];) {
-        list.clear();
-        const int end = order[i].first;
-        for (; i < begin[v + 1] && order[i].first == end; ++i)
-          list.push_back(order[i].second);
-        PairAround(list);
+        const int first = i;
+        while (i < begin[v + 1] && order[i].first == order[first].first) ++i;
+        PairAround(&order[first], i - first);
       }
-    }
+    });
   }
 
-  // The halves around one edge.
-  void PairAround(std::vector<int>& list) {
-    if (list.size() == 1) {
-      isInner_[half_[list[0]].loop] = true;
+  // The halves around one edge, given as the second of each pair.
+  void PairAround(const std::pair<int, int>* list, size_t num) {
+    if (num == 1) {
+      half_[list[0].second].isInner = true;
       return;
     }
     // Look along the first half. Halves in that direction have their outside
     // on the counter-clockwise side, the others on the clockwise side.
-    const Half first = half_[list[0]];
+    const int h0 = list[0].second;
+    const Half first = half_[h0];
     const auto isUp = [&](int h) { return half_[h].start == first.start; };
     // Counter-clockwise order from one half to another: 1 before a half turn,
     // 0 for same or opposite, -1 after.
@@ -1304,13 +1510,11 @@ class Convolution {
       int half;
       int quadrant;
     };
-    std::vector<Entry> sorted = {{list[0], 0}};
-    for (size_t i = 1; i < list.size(); ++i) {
-      const int t = turn(list[0], list[i]);
-      sorted.push_back({list[i], t > 0                      ? 1
-                                 : t < 0                    ? 3
-                                 : isSame(list[0], list[i]) ? 0
-                                                            : 2});
+    std::vector<Entry> sorted = {{h0, 0}};
+    for (size_t i = 1; i < num; ++i) {
+      const int h = list[i].second;
+      const int t = turn(h0, h);
+      sorted.push_back({h, t > 0 ? 1 : t < 0 ? 3 : isSame(h0, h) ? 0 : 2});
     }
     const auto before = [&](const Entry& a, const Entry& b) {
       if (a.quadrant != b.quadrant) return a.quadrant < b.quadrant;
@@ -1333,7 +1537,7 @@ class Convolution {
       if (h != s.half) {
         // The lowest facet stands for all.
         const int drop = half_[h].facet < half_[s.half].facet ? s.half : h;
-        isInner_[half_[drop].loop] = true;
+        half_[drop].isInner = true;
         s.half = drop == h ? s.half : h;
       }
     }
@@ -1347,8 +1551,8 @@ class Convolution {
         half_[t.half].pair = s.half;
       } else {
         // Something solid is between them.
-        if (s.hasUp) isInner_[half_[s.half].loop] = true;
-        if (t.hasDown) isInner_[half_[t.half].loop] = true;
+        if (s.hasUp) half_[s.half].isInner = true;
+        if (t.hasDown) half_[t.half].isInner = true;
       }
     }
   }
@@ -1490,11 +1694,15 @@ class Convolution {
   void Classify() {
     partVertA_ = PartVerts(a_);
     partVertB_ = PartVerts(b_);
+    const auto policy = autoPolicy(half_.size());
     DisjointSets sets(numLoop_);
-    for (const Half& h : half_)
+    for_each(policy, half_.begin(), half_.end(), [&](const Half& h) {
       if (h.pair >= 0) sets.unite(h.loop, half_[h.pair].loop);
-    for (int i = 0; i < numLoop_; ++i)
-      if (isInner_[i]) isInner_[sets.find(i)] = true;
+    });
+    std::vector<std::atomic<bool>> isInner(numLoop_);  // by set
+    for_each(policy, half_.begin(), half_.end(), [&](const Half& h) {
+      if (h.isInner) isInner[sets.find(h.loop)] = true;
+    });
     // For each surface left, test points next to its longest edges, far enough
     // for the errors of approximate points and normals not to matter.
     constexpr double kDistance = 1024;
@@ -1503,16 +1711,16 @@ class Convolution {
       double score;
       vec3 pos;
     };
-    std::vector<Sample> samples;
-    for (int i = 0; i < static_cast<int>(half_.size()); ++i) {
+    using Samples = std::vector<Sample>;
+    const auto sample = [&](int i, Samples& out) {
       const Half& h = half_[i];
-      if (h.pair < i) continue;
+      if (h.pair < i) return;
       const int set = sets.find(h.loop);
-      if (isInner_[set]) continue;
+      if (isInner[set]) return;
       const vec3 start = Value(points_[h.start].pos);
       const vec3 end = Value(points_[h.end].pos);
       const double length = la::length(end - start);
-      if (length < 16 * kDistance) continue;
+      if (length < 16 * kDistance) return;
       // Go into the middle of the empty sector.
       const vec3 along = (end - start) / length;
       const vec3 nh = la::normalize(Value(planes_[h.facet].n));
@@ -1522,28 +1730,45 @@ class Convolution {
       double angle =
           std::atan2(la::dot(la::cross(dh, dk), along), la::dot(dh, dk));
       if (angle < 0) angle += kTwoPi;
-      const vec3 out = std::cos(angle / 2) * dh + std::sin(angle / 2) * nh;
+      const vec3 dir = std::cos(angle / 2) * dh + std::sin(angle / 2) * nh;
       const double width = std::min(angle, 1.0);
-      if (length * width < 16 * kDistance) continue;
-      vec3 p = (start + end) / 2.0 + kDistance / width * out;
+      if (length * width < 16 * kDistance) return;
+      vec3 p = (start + end) / 2.0 + kDistance / width * dir;
       for (int axis : {0, 1, 2}) p[axis] = std::round(p[axis]);
-      samples.push_back({set, -length * width, p});
-    }
-    std::stable_sort(
+      out.push_back({set, -length * width, p});
+    };
+    Vec<Sample> samples;
+    Join(
+        samples,
+        InChunks<Samples>(half_.size(), 4096,
+                          [&](size_t begin, size_t end, Samples& out) {
+                            for (size_t i = begin; i < end; ++i) sample(i, out);
+                          }),
+        [](const Samples& s) -> auto& { return s; },
+        [](const Sample& s, size_t) { return s; });
+    manifold::stable_sort(
         samples.begin(), samples.end(), [](const Sample& a, const Sample& b) {
           return std::tie(a.set, a.score) < std::tie(b.set, b.score);
         });
-    // More than one, in case the first is in a very thin cell.
-    constexpr int kMaxTries = 8;
-    keepLoop_.assign(numLoop_, false);
-    int numTry = 0;
-    for (size_t i = 0; i < samples.size(); ++i) {
-      const int set = samples[i].set;
-      numTry = i > 0 && samples[i - 1].set == set ? numTry + 1 : 0;
-      if (numTry < kMaxTries && !keepLoop_[set])
-        keepLoop_[set] = !IsInSum(samples[i].pos);
-    }
-    for (int i = 0; i < numLoop_; ++i) keepLoop_[i] = keepLoop_[sets.find(i)];
+    std::vector<size_t> first;  // of each set
+    for (size_t i = 0; i < samples.size(); ++i)
+      if (i == 0 || samples[i].set != samples[i - 1].set) first.push_back(i);
+    first.push_back(samples.size());
+    Vec<char> keepSet(numLoop_, false);
+    for_each_n(autoPolicy(first.size(), 2), countAt(0_uz), first.size() - 1,
+               ctx_, [&](size_t i) {
+                 // More than one, in case the first is in a very thin cell.
+                 constexpr size_t kMaxTries = 8;
+                 const size_t end =
+                     std::min(first[i] + kMaxTries, first[i + 1]);
+                 bool keep = false;
+                 for (size_t j = first[i]; j < end && !keep; ++j)
+                   keep = !IsInSum(samples[j].pos);
+                 keepSet[samples[first[i]].set] = keep;
+               });
+    keepLoop_.resize_nofill(numLoop_);
+    for_each_n(autoPolicy(numLoop_), countAt(0), numLoop_,
+               [&](int i) { keepLoop_[i] = keepSet[sets.find(i)]; });
   }
 
   // ---------------------------------------------------------------- Output

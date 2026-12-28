@@ -1,0 +1,13 @@
+// A place to review elalish/manifold#2436 together with an agent. Its handoff
+// is AGENTS.md. Copilot is a part of VS Code, so it isn't listed here.
+{
+  "name": "Manifold #2436: RemoveOverlaps",
+  "image": "mcr.microsoft.com/devcontainers/base:3-ubuntu24.04",
+  "onCreateCommand": "sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake g++ gdb libgtest-dev libtbb-dev ninja-build pkg-config",
+  // Runs in a terminal while you can already read and ask.
+  "postCreateCommand": "cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMANIFOLD_PAR=ON && cmake --build build --target manifold_test",
+  "customizations": {
+    "codespaces": { "openFiles": ["AGENTS.md"] },
+    "vscode": { "extensions": ["anthropic.claude-code"] }
+  }
+}

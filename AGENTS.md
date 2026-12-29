@@ -52,18 +52,19 @@ changes:
   for half the size. `Run()` lists the steps in order. Its subclass
   `WindingArrangement` finds the winding, for `Sweep` and this.
 - `src/boolean_result.cpp` and `src/edge_op.cpp`: two fixes for properties. They
-  are in code that Booleans use, too. At elalish's wish they are also a pull
-  request of their own, from the branch `colinear-props`, and go away here once
-  that is merged. `growsFold` stays here.
+  are in code that Booleans use, too. At elalish's wish they have a
+  pull request of their own, #2453, and go away here once that is merged.
+  `growsFold` stays here.
 - `SwapFolds()` in `src/edge_op.cpp`, called by `RemoveFolds()` in
   `src/arrangement.h`: removes sheets without a volume, from sweeps too. That
-  helps with #2448, but doesn't fix all of it. `growsFold` in `Colinear()` belongs to it.
+  helps with #2448, but doesn't fix all of it. `growsFold` in `Colinear()`
+  belongs to it.
 - `test/overlap_test.cpp`: 24 tests. `Check()` compares the result with the
   winding of the input at random points.
 
 How it decides: around each edge, the order of the facets tells how the winding
-changes from one side of each to the next (`PairHalves`, in `src/arrangement.h`). That links all pieces
-that meet, so one ray for each connected part gives the winding everywhere
+changes from one side of each to the next (`PairHalves`, in
+`src/arrangement.h`). That links all pieces that meet, so one ray for each connected part gives the winding everywhere
 (`Classify`). A piece stays if the winding is positive behind it and not in
 front of it. Around an edge such pieces come in pairs, so the result is closed.
 
@@ -164,8 +165,8 @@ still running before you start one.
     cd build/test && ./manifold_test --gtest_filter='Overlap.*'
 
 With two threads of a fast desktop, the build took 2 minutes, these 24 tests 3
-seconds, and all 1,101 tests about 75 seconds. Look for mistakes with assertions on,
-in another folder:
+seconds, and all 1,101 tests about 75 seconds. Look for mistakes with assertions
+on, in another folder:
 
     cmake -B build-debug -G Ninja -DCMAKE_BUILD_TYPE=Release -DMANIFOLD_PAR=ON \
       -DMANIFOLD_DEBUG=ON -DMANIFOLD_ASSERT=ON -DMANIFOLD_STRICT=ON

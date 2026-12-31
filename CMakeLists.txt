@@ -69,6 +69,7 @@ option(
 option(MANIFOLD_TEST "Enable testing suite" ON)
 option(MANIFOLD_PYBIND "Build python bindings" OFF)
 option(MANIFOLD_CBIND "Build C (FFI) bindings" ON)
+option(MANIFOLD_FEATURES "Build the features, a layer above Manifold" OFF)
 # MANIFOLD_JSBIND is only available when building with Emscripten
 cmake_dependent_option(
   MANIFOLD_JSBIND
@@ -263,6 +264,9 @@ if(MANIFOLD_TEST)
   add_subdirectory(samples)
   add_subdirectory(test)
   add_subdirectory(extras)
+endif()
+if(MANIFOLD_FEATURES)
+  add_subdirectory(features)
 endif()
 
 include(${PROJECT_SOURCE_DIR}/cmake/info.cmake)

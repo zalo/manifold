@@ -2073,7 +2073,8 @@ TEST(Boolean, SweepCrossSectionInPlace) {
     path.push_back({{cosd(a), 0, -sind(a)}, {0, 1, 0}, vec3(0.0), vec3(0.0)});
   }
   const Manifold ball = Manifold::Sweep({disc}, path);
-  EXPECT_NEAR(ball.Volume(), 2 * kPi / 3, 0.02);
+  EXPECT_NEAR(ball.Volume(), Manifold::Revolve({disc}, {800}, 180).Volume(),
+              1e-6);
   // Smooth, it would be 4 pi.
   EXPECT_LT(ball.SurfaceArea(), 4 * kPi);
   EXPECT_GT(ball.SurfaceArea(), 4 * kPi - 0.1);
@@ -2252,6 +2253,16 @@ TEST(Boolean, SweepSectionsTwisted) {
     const double hull = pipe.Hull().Volume();
     EXPECT_EQ(pipe.Genus(), 1);
     EXPECT_NEAR(pipe.Volume(), hull * (1 - 0.99 * 0.99), 1e-12);
+    // The same if the pose turns, and not the points
+    const Polygons same = reversed(from);
+    const double c = cosd(degrees), s = sind(degrees);
+    const std::vector<mat3x4> turn = {AtHeight(0),
+                                      {{c, s, 0}, {-s, c, 0}, {}, {0, 0, 1}}};
+    for (const Manifold& turned :
+         {Manifold::Sweep({same, same}, turn), Manifold::Sweep(same, turn)}) {
+      EXPECT_EQ(turned.Genus(), 1);
+      EXPECT_NEAR(turned.Volume(), pipe.Volume(), 1e-9);
+    }
   }
 }
 
@@ -2351,6 +2362,52 @@ TEST(Boolean, SweepSectionsLoop) {
   }
 }
 
+// A loop whose last pose is the first one only up to rounding, also if it is
+// turned by half there. No sliver may stay where it closes.
+TEST(Boolean, SweepSectionsClosesLoops) {
+  const Polygons pipe = {{{-0.4, -0.3}, {0.4, -0.3}, {0.4, 0.3}, {-0.4, 0.3}},
+                         {{-0.2, -0.1}, {-0.2, 0.1}, {0.2, 0.1}, {0.2, -0.1}}};
+  const mat3 tilt =
+      la::qmat(la::rotation_quat(la::normalize(vec3(1, 2, 3)), 0.2));
+  for (const bool isTwisted : {false, true}) {
+    for (int n = 12; n < 28; ++n) {
+      SCOPED_TRACE(n);
+      std::vector<Polygons> sections;
+      std::vector<mat3x4> path;
+      for (int i = 0; i <= n; ++i) {
+        const double a = 2 * kPi * i / n, b = isTwisted ? a / 2 : 0;
+        const vec3 out(std::cos(a), std::sin(a), 0), up(0, 0, 1);
+        const vec3 x = std::cos(b) * out + std::sin(b) * up;
+        const vec3 y = std::cos(b) * up - std::sin(b) * out;
+        path.push_back(tilt * mat3x4(x, y, la::cross(x, y), 2.0 * out));
+        sections.push_back(pipe);
+        for (SimplePolygon& poly : sections.back())
+          for (vec2& v : poly) v *= 1 + 0.2 * std::cos(a);
+      }
+      for (const Manifold& loop :
+           {Manifold::Sweep(sections, path), Manifold::Sweep(pipe, path)}) {
+        EXPECT_EQ(loop.Genus(), 1);
+        EXPECT_EQ(loop.NumTri(), 16 * n);
+      }
+    }
+  }
+}
+
+// Only the X- and Y-axes and the positions count.
+TEST(Boolean, SweepSectionsZAxis) {
+  const Polygons one = {{{-1, -1}, {1, -1}, {1, 1}, {-1, 1}}};
+  const Polygons two = {{{-2, -2}, {2, -2}, {2, 2}, {-2, 2}}};
+  const double inf = std::numeric_limits<double>::infinity();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  for (const double z : {0.0, 1e200, inf, -inf, nan}) {
+    SCOPED_TRACE(z);
+    std::vector<mat3x4> path = {AtHeight(0), AtHeight(3)};
+    for (mat3x4& pose : path) pose[2] = vec3(z);
+    EXPECT_NEAR(Manifold::Sweep({one, two}, path).Volume(), 28, 1e-12);
+    EXPECT_NEAR(Manifold::Sweep(one, path).Volume(), 12, 1e-12);
+  }
+}
+
 // Outlines are not cleaned up before, only what they make.
 TEST(Boolean, SweepSectionsOverlap) {
   ManifoldParamGuard guard;
@@ -2430,6 +2487,37 @@ TEST(Boolean, SweepFold) {
   }
 }
 
+// Each side of the cube turns about a line inside of it, so one half moves out
+// and the other half moves in. A few steps must be as good as many.
+TEST(Boolean, SweepTurnsInPlace) {
+  const Manifold cube = Manifold::Cube(vec3(10.0), true);
+  const auto turn = [](int numStep, double degrees = 30) {
+    std::vector<mat3x4> path;
+    for (int i = 0; i <= numStep; ++i) {
+      const double angle = degrees * i / numStep;
+      const double c = cosd(angle), s = sind(angle);
+      path.push_back({{c, s, 0}, {-s, c, 0}, {0, 0, 1}, {0, 0, 0}});
+    }
+    return path;
+  };
+  const Manifold coarse = cube.Sweep(turn(8)), fine = cube.Sweep(turn(128));
+  EXPECT_NEAR(coarse.Volume(), 1255.4, 0.5);
+  EXPECT_NEAR(fine.Volume(), 1255.6, 0.1);
+  // The space around it moves in at the same places.
+  const Manifold around = Manifold::Cube(vec3(20.0), true) - cube;
+  EXPECT_NEAR((cube - around.Sweep(turn(8))).Volume(), 839.2, 0.1);
+
+  // A plate that is much thinner than the wedge would have one at both sides.
+  const auto extra = [&](double thick) {
+    const Manifold plate = Manifold::Cube({2, thick, 2}, true);
+    return plate.Sweep(turn(1, 10)).Volume() /
+               plate.Sweep(turn(32, 10)).Volume() -
+           1;
+  };
+  EXPECT_LT(extra(0.1), 0.001);
+  EXPECT_LT(extra(0.01), 0.5);
+}
+
 // Folds can also reach past the next triangle, or be where the two halves of a
 // longer path meet. Here the L turns around an axis in equal steps.
 TEST(Boolean, SweepFoldTurns) {
@@ -2457,7 +2545,7 @@ TEST(Boolean, SweepFoldTurns) {
     int numStep;
     double step, area;
   } cases[] = {
-      {0, 4, 45, 16.841257}, {0.5, 2, 60, 18.399449}, {0.5, 3, 45, 20.348831}};
+      {0, 4, 45, 16.841257}, {0.5, 2, 60, 18.330127}, {0.5, 3, 45, 20.487703}};
   for (const auto& c : cases) {
     const double volume =
         Manifold::Sweep(lShape, turns(0, c.radius, c.numStep, c.step)).Volume();
@@ -2467,8 +2555,14 @@ TEST(Boolean, SweepFoldTurns) {
       const Manifold sweep = Manifold::Sweep(lShape, path);
       EXPECT_NEAR(sweep.Volume(), volume, 1e-9);
       EXPECT_NEAR(sweep.SurfaceArea(), c.area, 1e-6);
+      // Folds must also go if there are properties.
+      const Manifold withProps = solid.Sweep(path);
+      Manifold steps;
+      for (int i = 0; i < c.numStep; ++i)
+        steps += solid.Sweep({path[i], path[i + 1]});
+      EXPECT_NEAR(withProps.SurfaceArea(), steps.SurfaceArea(), 1e-6);
       // The properties of a face must not reach past its border.
-      const MeshGL64 mesh = solid.Sweep(path).GetMeshGL64();
+      const MeshGL64 mesh = withProps.GetMeshGL64();
       ASSERT_EQ(mesh.numProp, 6u);
       for (size_t i = 0; i < mesh.vertProperties.size(); i += 6) {
         const double* prop = &mesh.vertProperties[i + 3];
@@ -2504,7 +2598,7 @@ TEST(Boolean, SweepFoldCrosses) {
     }
     const Manifold sweep = Manifold::Sweep(tShape, path);
     EXPECT_NEAR(sweep.Volume(), 3.897114, 1e-6);
-    EXPECT_NEAR(sweep.SurfaceArea(), 18.033327, 1e-6);
+    EXPECT_NEAR(sweep.SurfaceArea(), 17.908327, 1e-6);
   }
 }
 
@@ -2755,7 +2849,7 @@ TEST(Boolean, SweepWarpFolds) {
                  vec3(std::sin(phase.y), std::sin(phase.z), std::sin(phase.x));
           });
   EXPECT_EQ(waves.Genus(), 0);
-  EXPECT_NEAR(waves.Volume(), 6.2164, 1e-3);
+  EXPECT_NEAR(waves.Volume(), 6.1925, 1e-3);
 }
 
 TEST(Boolean, SweepWarpErrors) {

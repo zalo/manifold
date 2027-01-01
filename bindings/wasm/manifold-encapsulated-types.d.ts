@@ -175,8 +175,8 @@ export class CrossSection {
    * Between two poses each vert moves in a straight line, so use enough of them
    * for turns.
    *
-   * @param path The poses in order, of which the Z-axis is not used. For a
-   *     closed loop, repeat the first one at the end.
+   * @param path The poses in order. For a closed loop, repeat the first one at
+   *     the end.
    * @group Transformations
    */
   sweep(path: readonly Readonly<Mat4>[]): Manifold;
@@ -642,17 +642,21 @@ export class Manifold {
    * same point of the same outline in the next cross-section. So the order of
    * the points decides what becomes what. For curved sides, use more poses.
    *
-   * The outlines can touch or cross each other and themselves, and the result
-   * will still never overlap itself. So the number of parts or holes can
-   * change:
-   * - Where a part divides, use two outlines from the start, which share the
-   *   cut.
+   * The outlines can touch or overlap each other and themselves. Inside is
+   * where they wind around a point a positive number of times: parts that
+   * overlap become one, and a part fills a hole that it overlaps. So the number
+   * of parts or holes can change:
+   * - Where a part divides, use two outlines from the start: two copies in the
+   *   same place that move apart, or two pieces that share the cut.
+   * - Where a pipe divides, sweep its outside and its hole on their own and
+   *   subtract one from the other, because the walls of two copies would cross
+   *   inside the pipe and block it.
    * - Where a hole or a part starts or ends, all of its points are in one
    *   place.
    * - Where a ring opens, one outline goes around its outside, in along the
    *   cut, around its inside, and out again.
    *
-   * Parts that only touch along a cut in one of the poses are not connected
+   * Pieces that share a cut in only one of the poses just touch in a line
    * there. To connect them, use that cross-section for two poses in a row.
    *
    * Throws a ManifoldError with code 'InvalidConstruction' if the
@@ -663,8 +667,8 @@ export class Manifold {
    * clockwise holes. Each cross-section needs the same number of outlines with
    * the same numbers of points, and those with fewer than three are ignored. A
    * CrossSection can drop or reorder points, so make them without it.
-   * @param path The poses in order, of which the Z-axis is not used. For a
-   * closed loop, repeat the first one at the end, and its cross-section too.
+   * @param path The poses in order. For a closed loop, repeat the first one at
+   * the end, and its cross-section too.
    * @group Polygons
    */
   static sweepSections(
@@ -702,7 +706,7 @@ export class Manifold {
    * or strictly below the level throughout the box. Return false if unsure.
    * Skipping a crossing can omit geometry or cause an InvalidConstruction
    * error.
-   * @group Constructors
+   * @group Functions
    */
   static levelSet(
       sdf: (point: Vec3) => number, bounds: Box, edgeLength: number,
@@ -722,7 +726,7 @@ export class Manifold {
    * @param edgeLength See levelSet().
    * @param level See levelSet().
    * @param tolerance See levelSet().
-   * @group Constructors
+   * @group Functions
    */
   static levelSetBatch(
       sdf: (points: Float64Array, values: Float64Array, count: number) => void,
@@ -808,7 +812,7 @@ export class Manifold {
    * transform() to preserve smoothing under an affine change.
    *
    * @param warpFunc A function that modifies a given vertex position.
-   * @group Transformations
+   * @group Functions
    */
   warp(warpFunc: (vert: Vec3) => void): Manifold;
 
@@ -817,6 +821,7 @@ export class Manifold {
    * (length = count * 3) and may modify it in-place. Clears smoothing tangents
    * and recorded-normal flags while preserving property values, and throws
    * like warp().
+   * @group Functions
    */
   warpBatch(warpFunc: (verts: Float64Array, count: number) => void): Manifold;
 
@@ -1085,7 +1090,7 @@ export class Manifold {
    *     scale of zero is fine, but a pose that mirrors throws an error with the
    *     code InvalidConstruction. For a closed loop, repeat the first pose at
    *     the end.
-   * @group Boolean
+   * @group Functions
    */
   sweep(path: readonly Readonly<Mat4>[]): Manifold;
 
@@ -1110,7 +1115,7 @@ export class Manifold {
    * @param warpFunc A function that modifies a given vertex position. It also
    *     gets the time from 0 to 1. A solid that is inside out as a whole at one
    *     of the times throws an error with the code InvalidConstruction.
-   * @group Boolean
+   * @group Functions
    */
   sweep(numSteps: number, warpFunc: (vert: Vec3, time: number) => void):
       Manifold;
@@ -1119,7 +1124,7 @@ export class Manifold {
    * Batch version of sweep() with a function. The callback is called once for
    * each time. It receives a flat array of xyzxyz... (length = count * 3) and
    * may modify it in-place.
-   * @group Boolean
+   * @group Functions
    */
   sweepBatch(
       numSteps: number,
@@ -1146,7 +1151,7 @@ export class Manifold {
    * volume, and calling this again can change the mesh there. Parts of less
    * than about 100 times the precision can get lost.
    *
-   * @group Boolean
+   * @group Cleanup
    */
   removeOverlaps(): Manifold;
 
@@ -1277,7 +1282,7 @@ export class Manifold {
    *
    * @param tolerance Simplification tolerance, lower-bounded by the manifold's
    *     epsilon.
-   * @group Transformations
+   * @group Cleanup
    */
   simplify(tolerance?: number): Manifold;
 
@@ -1285,7 +1290,7 @@ export class Manifold {
    * Returns a copy of the manifold with all degenerate triangles removed, as
    * well as collapsing coplanar edges that are not important boundaries.
    *
-   * @group Transformations
+   * @group Cleanup
    */
   removeDegenerates(): Manifold;
 
@@ -1336,7 +1341,7 @@ export class Manifold {
    * @param endpoint The end point of the ray segment.
    * @returns Array of RayHit sorted by distance, empty on miss.
    *
-   * @group Spatial Queries
+   * @group Measurement
    */
   rayCast(origin: Vec3, endpoint: Vec3): RayHit[];
 
@@ -1344,7 +1349,7 @@ export class Manifold {
    * Returns the closest surface point for each query point, in input order.
    * The distance is infinite for an empty manifold or a non-finite point.
    *
-   * @group Spatial Queries
+   * @group Measurement
    */
   nearestPoint(points: Vec3[]): RayHit[];
 
@@ -1356,7 +1361,7 @@ export class Manifold {
    *
    * @param points The 3D query points.
    *
-   * @group Spatial Queries
+   * @group Measurement
    */
   windingNumber(points: Vec3[]): number[];
 
@@ -1461,6 +1466,7 @@ export class Manifold {
    *     manifolds. Ensure separate IDs are used for mesh inputs containing
    *     properties, generally by calling this function without arguments just
    *     after construction.
+   * @group Properties
    */
   asOriginal(id?: number): Manifold;
 
@@ -1469,7 +1475,7 @@ export class Manifold {
    * by product manifolds. If this manifold is a product, this
    * returns -1.
    *
-   * @group Mesh ID
+   * @group Properties
    */
   originalID(): number;
 
@@ -1478,7 +1484,7 @@ export class Manifold {
    * triangles that can be looked up after further operations. Assign to
    * Mesh.runOriginalID vector.
    *
-   * @group Mesh ID
+   * @group Properties
    */
   static reserveIDs(count: number): number;
 

@@ -1320,19 +1320,17 @@ Manifold Manifold::SweepBatch(
 /**
  * The space that a cross-section passes through while it moves along a path.
  *
- * Between two poses each vert moves in a straight line, so use enough of them
- * for turns.
+ * Between two poses each vert moves in a straight line, and a side that is
+ * twisted bends along its shorter diagonal. So use enough of them for turns.
  *
- * @param crossSection A set of non-overlapping polygons to sweep.
- * @param path The poses in order, of which the Z-axis is not used. For a closed
- * loop, repeat the first one at the end.
+ * @param crossSection A set of non-overlapping polygons to sweep,
+ * counter-clockwise with clockwise holes.
+ * @param path The poses in order. For a closed loop, repeat the first one at
+ * the end.
  */
 Manifold Manifold::Sweep(const Polygons& crossSection,
                          const std::vector<mat3x4>& path) {
-  // The poses flatten the solid, so its height makes no difference.
-  std::vector<mat3x4> flat = path;
-  for (mat3x4& pose : flat) pose[2] = vec3(0.0);
-  return Extrude(crossSection, 1).Sweep(flat);
+  return Sweep(std::vector<Polygons>(path.size(), crossSection), path);
 }
 
 /**
@@ -1344,32 +1342,38 @@ Manifold Manifold::Sweep(const Polygons& crossSection,
  * points decides what becomes what. A side that is twisted bends along its
  * shorter diagonal. For curved sides, use more poses.
  *
- * The outlines can touch or cross each other and themselves, and the result
- * will still never overlap itself. So the number of parts or holes can change:
- * - Where a part divides, use two outlines from the start, which share the cut.
+ * The outlines can touch or overlap each other and themselves. Inside is where
+ * they wind around a point a positive number of times: parts that overlap
+ * become one, and a part fills a hole that it overlaps. So the number of parts
+ * or holes can change:
+ * - Where a part divides, use two outlines from the start: two copies in the
+ *   same place that move apart, or two pieces that share the cut.
+ * - Where a pipe divides, sweep its outside and its hole on their own and
+ *   subtract one from the other, because the walls of two copies would cross
+ *   inside the pipe and block it.
  * - Where a hole or a part starts or ends, all of its points are in one place.
  * - Where a ring opens, one outline goes around its outside, in along the cut,
  *   around its inside, and out again.
  *
- * Parts that only touch along a cut in one of the poses are not connected
- * there. To connect them, use that cross-section for two poses in a row.
+ * Pieces that share a cut in only one of the poses just touch in a line there.
+ * To connect them, use that cross-section for two poses in a row.
  *
  * @param crossSections The outlines at each pose, counter-clockwise with
  * clockwise holes. Each cross-section needs the same number of outlines with
  * the same numbers of points, and those with fewer than three are ignored. If
  * one doesn't fit, or there is not one for each pose, or anything is not
  * finite, it returns an empty Manifold with InvalidConstruction status.
- * @param path The poses in order, of which the Z-axis is not used. For a closed
- * loop, repeat the first one at the end, and its cross-section too.
+ * @param path The poses in order. For a closed loop, repeat the first one at
+ * the end, and its cross-section too.
  */
 Manifold Manifold::Sweep(const std::vector<Polygons>& crossSections,
                          const std::vector<mat3x4>& path) {
   if (crossSections.size() != path.size()) return Invalid();
+  std::vector<mat3x4> flat = path;
   size_t numVert = 0;
   for (size_t i = 0; i < path.size(); ++i) {
-    mat3x4 pose = path[i];
-    pose[2] = vec3(0.0);
-    if (!la::all(la::isfinite(pose)) ||
+    flat[i][2] = vec3(0.0);
+    if (!la::all(la::isfinite(flat[i])) ||
         crossSections[i].size() != crossSections[0].size())
       return Invalid();
     for (size_t j = 0; j < crossSections[i].size(); ++j) {
@@ -1384,7 +1388,7 @@ Manifold Manifold::Sweep(const std::vector<Polygons>& crossSections,
   if (numVert > std::numeric_limits<int>::max() / 12)
     return PropagateStatus(Error::ResultTooLarge);
   return Manifold(
-      std::make_shared<Impl>(Impl::Sweep(crossSections, path, nullptr)));
+      std::make_shared<Impl>(Impl::Sweep(crossSections, flat, nullptr)));
 }
 
 /**

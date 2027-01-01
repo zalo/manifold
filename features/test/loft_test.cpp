@@ -664,14 +664,13 @@ TEST(Loft, Invalid) {
 }
 
 TEST(Loft, PlanesThatMeet) {
-  // The planes meet inside of the profiles, so one half goes backward. Sweep()
-  // can add some space around the line where they meet.
+  // The planes meet inside of the profiles, so one half goes backward. The two
+  // halves only touch in the line where the planes meet.
   const Polygons square = {kSquare};
   const Manifold fan = Loft({square, square}, {Around(0, 0), Around(40, 0)});
   EXPECT_EQ(fan.Status(), kNoError);
-  EXPECT_EQ(fan.Decompose().size(), 1);
-  EXPECT_GE(fan.Volume(), 2 * sind(40) - 1e-5);
-  EXPECT_LE(fan.Volume(), 3 * sind(40) + 1e-5);
+  EXPECT_EQ(fan.Decompose().size(), 2);
+  EXPECT_NEAR(fan.Volume(), 2 * sind(40), 1e-5);
 }
 
 TEST(Loft, MatchedSteps) {
